@@ -1,0 +1,103 @@
+name: Encrypted Charge APK Build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SOURCE_COMMIT: ${{ secrets.SOURCE_COMMIT }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.SOURCE_REPOSITORY }}
+          ref: ${{ secrets.SOURCE_COMMIT }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          path: private-source
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Prepare signing
+        env:
+          KEYSTORE_B64: ${{ secrets.CHARGE_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+      - name: Build privately
+        working-directory: private-source/android
+        env:
+          CHARGE_KEYSTORE: ${{ runner.temp }}/release.jks
+          CHARGE_STORE_PASSWORD: ${{ secrets.CHARGE_STORE_PASSWORD }}
+          CHARGE_KEY_PASSWORD: ${{ secrets.CHARGE_KEY_PASSWORD }}
+        run: |
+          set +e
+          gradle --no-daemon :app:testDebugUnitTest :app:lintRelease :app:assembleRelease > "$RUNNER_TEMP/build.log" 2>&1
+          result=$?
+          if [ "$result" -eq 0 ]; then
+            signer=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+            "$signer" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk > "$RUNNER_TEMP/signature.txt" 2>&1
+            result=$?
+          fi
+          printf '%s' "$result" > "$RUNNER_TEMP/build.exitcode"
+          exit "$result"
+      - name: Encrypt outputs
+        if: always()
+        env:
+          OUTPUT_KEY_B64: ${{ secrets.OUTPUT_KEY_B64 }}
+        run: |
+          python -m pip install --quiet cryptography
+          python - <<'PY'
+          import base64, hashlib, io, json, os, secrets, zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          temporary = Path(os.environ['RUNNER_TEMP'])
+          source = Path('private-source')
+          build = source / 'android/app/build'
+          apk = build / 'outputs/apk/release/app-release.apk'
+          output = Path('encrypted-output')
+          output.mkdir(exist_ok=True)
+          record = {'source_commit': os.environ['SOURCE_COMMIT'],
+                    'executor_commit': os.environ['GITHUB_SHA'],
+                    'run_id': int(os.environ['GITHUB_RUN_ID']),
+                    'build_exitcode': int((temporary / 'build.exitcode').read_text()) if (temporary / 'build.exitcode').exists() else 255,
+                    'tests': 0, 'test_failures': 0, 'test_errors': 0, 'lint_errors': None}
+          for path in (build / 'test-results/testDebugUnitTest').glob('TEST-*.xml'):
+              suite = ET.parse(path).getroot()
+              for field, key in [('tests','tests'), ('failures','test_failures'), ('errors','test_errors')]:
+                  record[key] += int(suite.get(field, '0'))
+          lint = build / 'reports/lint-results-release.xml'
+          if lint.exists():
+              record['lint_errors'] = sum(1 for item in ET.parse(lint).getroot().findall('issue') if item.get('severity') in ('Error','Fatal'))
+          buffer = io.BytesIO()
+          with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+              for name in ['build.log','build.exitcode','signature.txt']:
+                  path = temporary / name
+                  if path.is_file(): archive.write(path, name)
+              if apk.is_file():
+                  record.update(apk_sha256=hashlib.sha256(apk.read_bytes()).hexdigest(), apk_bytes=apk.stat().st_size)
+                  archive.write(apk, 'app-release.apk')
+              for directory in ['reports','test-results']:
+                  for path in (build / directory).rglob('*'):
+                      if path.is_file(): archive.write(path, path.relative_to(build).as_posix())
+              archive.writestr('build-meta.json', json.dumps(record, indent=2) + '\n')
+          key = base64.b64decode(os.environ['OUTPUT_KEY_B64'], validate=True)
+          nonce = secrets.token_bytes(12)
+          encrypted = nonce + AESGCM(key).encrypt(nonce, buffer.getvalue(), b'charge-control-android-v1')
+          (output / 'payload.enc').write_bytes(encrypted)
+          (output / 'SHA256SUMS.txt').write_text(hashlib.sha256(encrypted).hexdigest() + '  payload.enc\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encrypted-container
+          path: encrypted-output/
+          retention-days: 14
